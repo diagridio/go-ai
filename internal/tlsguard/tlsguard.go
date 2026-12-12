@@ -258,14 +258,17 @@ func walkFiles(root string) ([]string, error) {
 		files = append(files, rel)
 		return nil
 	})
-	return files, err
+	if err != nil {
+		return nil, fmt.Errorf("tlsguard: walk %s: %w", root, err)
+	}
+	return files, nil
 }
 
 // CheckRepo checks every listed file under root that Skip does not exclude.
 func CheckRepo(root string) ([]Finding, error) {
 	files, err := ListFiles(root)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tlsguard: list files: %w", err)
 	}
 	var out []Finding
 	for _, rel := range files {
@@ -277,7 +280,7 @@ func CheckRepo(root string) ([]Finding, error) {
 			continue // tracked but deleted in the working tree
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("tlsguard: read %s: %w", rel, err)
 		}
 		out = append(out, CheckFile(filepath.ToSlash(rel), content)...)
 	}
