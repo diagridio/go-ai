@@ -423,15 +423,7 @@ func TestVerifyToleratesUnknownKeyType(t *testing.T) {
 	// The unknown key comes first, so a parser that stops at it never reaches
 	// the RSA key.
 	set.Keys = append([]json.RawMessage{akp}, set.Keys...)
-	body, err := json.Marshal(set)
-	if err != nil {
-		t.Fatalf("marshal mixed key set: %v", err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
-	}))
-	t.Cleanup(server.Close)
+	server := newJWKSServer(t, set)
 
 	v := NewJWKSVerifier(testIssuer, server.URL, "")
 	t.Cleanup(func() { _ = v.Close() })
@@ -1162,9 +1154,11 @@ func TestBuildVerifierPrefersPublishedJWKSURI(t *testing.T) {
 	}
 }
 
-// newJWKSServer serves set at /jwks.json on loopback, so a test that builds a
-// real verifier warms against it rather than the public internet.
-func newJWKSServer(t *testing.T, set jwk.Set) *httptest.Server {
+// newJWKSServer serves set, JSON-encoded, at /jwks.json on loopback, so a test
+// that builds a real verifier warms against it rather than the public internet.
+// set is any value that encodes as a key set, so a test can serve keys jwx
+// itself would refuse to hold.
+func newJWKSServer(t *testing.T, set any) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
