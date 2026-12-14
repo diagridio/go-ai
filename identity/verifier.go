@@ -209,7 +209,16 @@ func (v *JWKSVerifier) jwksCache() (*jwk.Cache, error) {
 	if v.cache == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		fresh := jwk.NewCache(ctx)
-		if err := fresh.Register(v.jwksURI, jwk.WithMinRefreshInterval(jwksCacheLifetime)); err != nil {
+		// WithIgnoreParseError skips a key jwx cannot parse instead of
+		// rejecting the whole set. Without it, an issuer adding a key type jwx
+		// does not know, such as a post-quantum ML-DSA key (kty AKP), would
+		// fail every token, including ones still signed RS256. The cost: a
+		// malformed key is dropped silently, so a token naming it fails as an
+		// unknown kid rather than as a parse error.
+		if err := fresh.Register(v.jwksURI,
+			jwk.WithMinRefreshInterval(jwksCacheLifetime),
+			jwk.WithIgnoreParseError(true),
+		); err != nil {
 			cancel()
 			return nil, fmt.Errorf("identity: register jwks %q: %w", v.jwksURI, err)
 		}
