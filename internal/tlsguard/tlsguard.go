@@ -6,7 +6,8 @@
 //
 // Go 1.24 and later offer the hybrid key exchange by default, so this repo
 // gets it with no code. One line can turn it off without any other test
-// noticing: an old go directive, the tlsmlkem GODEBUG setting, a
+// noticing: an old go directive, the tlsmlkem or tlssecpmlkem GODEBUG
+// setting, a
 // CurvePreferences list without a hybrid curve, or a MaxVersion below TLS 1.3.
 // The test in this package scans every tracked file for those.
 package tlsguard
@@ -39,7 +40,7 @@ const (
 	minGoMinor = 24
 
 	msgGoDirective  = "go directive %s is below 1.24, which does not offer the hybrid post-quantum key exchange by default; raise it to 1.24 or later"
-	msgTLSMLKEM     = "GODEBUG tlsmlkem disabled here switches off the hybrid post-quantum key exchange; remove the setting"
+	msgTLSMLKEM     = "GODEBUG %s=0 here switches off the hybrid post-quantum key exchange; remove the setting"
 	msgCurvesNone   = "CurvePreferences names no hybrid post-quantum curve; add tls.X25519MLKEM768 (or tls.SecP256r1MLKEM768 / tls.SecP384r1MLKEM1024), or leave CurvePreferences unset"
 	msgCurvesOpaque = "CurvePreferences is set from a value this check cannot read; write the list inline (for example []tls.CurveID{tls.X25519MLKEM768, tls.X25519}) so it can confirm a hybrid post-quantum curve is included"
 	msgMaxVersion   = "MaxVersion caps TLS at 1.2 or older, which has no hybrid post-quantum key exchange; remove MaxVersion or set it to tls.VersionTLS13"
@@ -47,10 +48,10 @@ const (
 
 var (
 	goDirectiveRE = regexp.MustCompile(`^\s*go\s+(\d+)\.(\d+)`)
-	tlsmlkemRE    = regexp.MustCompile(`tlsmlkem\s*=\s*0\b`)
-	// A tlsmlkem setting inside a Go string literal: "..." or `...`.
-	goStringTLSMLKEMRE = regexp.MustCompile("[\"`][^\"`]*tlsmlkem\\s*=\\s*0\\b")
-	goDebugRE          = regexp.MustCompile(`^\s*//go:debug\b`)
+	// tlsmlkem (Go 1.24) turns off X25519MLKEM768; tlssecpmlkem (Go 1.26)
+	// turns off SecP256r1MLKEM768 and SecP384r1MLKEM1024.
+	tlsmlkemRE = regexp.MustCompile(`\b(tlsmlkem|tlssecpmlkem)\s*=\s*0\b`)
+	goDebugRE  = regexp.MustCompile(`^\s*//go:debug\b`)
 	// The assignment: a struct field (`:`) or a plain `=`, not a `==` comparison.
 	curvePrefsRE = regexp.MustCompile(`\bCurvePreferences\s*(?::|=([^=]|$))`)
 	hybridRE     = regexp.MustCompile(`\b(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024)\b`)
@@ -89,7 +90,9 @@ const (
 func kindOf(path string) kind {
 	base := filepath.Base(path)
 	switch {
-	case base == "go.mod":
+	// go.work carries go and godebug directives too, and in workspace mode
+	// its GODEBUG defaults replace the module's.
+	case base == "go.mod", base == "go.work":
 		return kindGoMod
 	case strings.HasSuffix(base, ".go"):
 		return kindGo
@@ -130,21 +133,32 @@ func CheckFile(path string, content []byte) []Finding {
 				}
 			}
 			// Covers `godebug tlsmlkem=0` and a line inside a godebug block.
-			if !strings.HasPrefix(trimmed, "//") && tlsmlkemRE.MatchString(line) {
-				add(n, msgTLSMLKEM)
+			if !strings.HasPrefix(trimmed, "//") {
+				if m := tlsmlkemRE.FindStringSubmatch(line); m != nil {
+					add(n, fmt.Sprintf(msgTLSMLKEM, m[1]))
+				}
 			}
 		case kindGo:
-			if goDebugRE.MatchString(line) && tlsmlkemRE.MatchString(line) {
-				add(n, msgTLSMLKEM)
-			} else if !strings.HasPrefix(trimmed, "//") && goStringTLSMLKEMRE.MatchString(line) {
-				add(n, msgTLSMLKEM)
+			if goDebugRE.MatchString(line) {
+				if m := tlsmlkemRE.FindStringSubmatch(line); m != nil {
+					add(n, fmt.Sprintf(msgTLSMLKEM, m[1]))
+				}
+			} else {
+				for _, lit := range goStringLiterals(line) {
+					if m := tlsmlkemRE.FindStringSubmatch(lit); m != nil {
+						add(n, fmt.Sprintf(msgTLSMLKEM, m[1]))
+						break
+					}
+				}
 			}
 			if maxVersionRE.MatchString(line) {
 				add(n, msgMaxVersion)
 			}
 		case kindConfig:
-			if !strings.HasPrefix(trimmed, "#") && tlsmlkemRE.MatchString(line) {
-				add(n, msgTLSMLKEM)
+			if !strings.HasPrefix(trimmed, "#") {
+				if m := tlsmlkemRE.FindStringSubmatch(line); m != nil {
+					add(n, fmt.Sprintf(msgTLSMLKEM, m[1]))
+				}
 			}
 		}
 	}
@@ -160,6 +174,35 @@ func CheckFile(path string, content []byte) []Finding {
 			if msg := checkCurveValue(text[valStart:]); msg != "" {
 				add(strings.Count(text[:start], "\n")+1, msg)
 			}
+		}
+	}
+	return out
+}
+
+// goStringLiterals returns the contents of the "..." and `...` literals on
+// one line of Go source, stopping at a // comment so text after a string is
+// not mistaken for part of it. A raw string that spans lines is not followed.
+func goStringLiterals(line string) []string {
+	var out []string
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			return out
+		case c == '\'':
+			// Skip a rune literal such as '"' so its quote does not open a string.
+			for i++; i < len(line) && line[i] != '\''; i++ {
+				if line[i] == '\\' {
+					i++
+				}
+			}
+		case c == '"' || c == '`':
+			start := i + 1
+			for i++; i < len(line) && line[i] != c; i++ {
+				if c == '"' && line[i] == '\\' {
+					i++
+				}
+			}
+			out = append(out, line[start:min(i, len(line))])
 		}
 	}
 	return out
