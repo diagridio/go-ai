@@ -29,6 +29,12 @@ func TestRepoKeepsHybridKeyExchange(t *testing.T) {
 	}
 }
 
+// goSrc wraps body in a Go file that parses, as the body of a function with
+// a *tls.Config, a []tls.CurveID and a uint16 in scope.
+func goSrc(body string) string {
+	return "package p\n\nimport \"crypto/tls\"\n\nfunc f(cfg *tls.Config, curves []tls.CurveID, v uint16) {\n" + body + "\n}\n"
+}
+
 func TestCheckFile(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -58,7 +64,7 @@ func TestCheckFile(t *testing.T) {
 		{"go comment passes", "main.go", "package main\n// never set tlsmlkem=0\n", ""},
 		{"go string then comment passes", "main.go", "package main\nvar x = \"a\" // never set tlsmlkem=0\n", ""},
 		{"go rune quote then comment passes", "main.go", "package main\nvar r = '\"' // never set tlsmlkem=0\n", ""},
-		{"go second string fails", "main.go", "package main\nf(\"a\", \"GODEBUG=tlsmlkem=0\")\n", "tlsmlkem=0"},
+		{"go second string fails", "main.go", goSrc("f(\"a\", \"GODEBUG=tlsmlkem=0\")"), "tlsmlkem=0"},
 		{"go escaped quote string fails", "main.go", "package main\nvar s = \"\\\"x\\\" tlsmlkem=0\"\n", "tlsmlkem=0"},
 		{"go string tlsmlkem=1 passes", "main.go", "package main\nvar s = \"tlsmlkem=1\"\n", ""},
 		{"Dockerfile passes", "Dockerfile", "FROM scratch\nENV GODEBUG=tlsrsakex=1\n", ""},
@@ -71,27 +77,27 @@ func TestCheckFile(t *testing.T) {
 		{"unknown type ignored", "notes.txt", "tlsmlkem=0\n", ""},
 
 		// CurvePreferences
-		{"curves inline hybrid passes", "c.go", "c := &tls.Config{\n\tCurvePreferences: []tls.CurveID{\n\t\ttls.X25519MLKEM768,\n\t\ttls.X25519,\n\t},\n}\n", ""},
-		{"curves SecP256r1MLKEM768 passes", "c.go", "cfg.CurvePreferences = []tls.CurveID{tls.SecP256r1MLKEM768}\n", ""},
-		{"curves SecP384r1MLKEM1024 passes", "c.go", "cfg.CurvePreferences = []tls.CurveID{tls.SecP384r1MLKEM1024}\n", ""},
-		{"curves append hybrid passes", "c.go", "cfg.CurvePreferences = append(curves, tls.X25519MLKEM768)\n", ""},
-		{"curves nil passes", "c.go", "cfg.CurvePreferences = nil\n", ""},
-		{"curves comparison passes", "c.go", "if cfg.CurvePreferences == nil {}\n", ""},
-		{"curves inline classical fails", "c.go", "c := &tls.Config{\n\tCurvePreferences: []tls.CurveID{\n\t\ttls.X25519,\n\t\ttls.CurveP256,\n\t},\n}\n", "names no hybrid"},
-		{"curves variable fails", "c.go", "c := &tls.Config{CurvePreferences: curves}\n", "write the list inline"},
-		{"curves call fails", "c.go", "cfg.CurvePreferences = defaultCurves()\n", "write the list inline"},
-		{"curves append classical fails", "c.go", "cfg.CurvePreferences = append(curves, tls.X25519)\n", "write the list inline"},
+		{"curves inline hybrid passes", "c.go", goSrc("c := &tls.Config{\n\tCurvePreferences: []tls.CurveID{\n\t\ttls.X25519MLKEM768,\n\t\ttls.X25519,\n\t},\n}\n"), ""},
+		{"curves SecP256r1MLKEM768 passes", "c.go", goSrc("cfg.CurvePreferences = []tls.CurveID{tls.SecP256r1MLKEM768}\n"), ""},
+		{"curves SecP384r1MLKEM1024 passes", "c.go", goSrc("cfg.CurvePreferences = []tls.CurveID{tls.SecP384r1MLKEM1024}\n"), ""},
+		{"curves append hybrid passes", "c.go", goSrc("cfg.CurvePreferences = append(curves, tls.X25519MLKEM768)\n"), ""},
+		{"curves nil passes", "c.go", goSrc("cfg.CurvePreferences = nil\n"), ""},
+		{"curves comparison passes", "c.go", goSrc("if cfg.CurvePreferences == nil {}\n"), ""},
+		{"curves inline classical fails", "c.go", goSrc("c := &tls.Config{\n\tCurvePreferences: []tls.CurveID{\n\t\ttls.X25519,\n\t\ttls.CurveP256,\n\t},\n}\n"), "names no hybrid"},
+		{"curves variable fails", "c.go", goSrc("c := &tls.Config{CurvePreferences: curves}\n"), "write the list inline"},
+		{"curves call fails", "c.go", goSrc("cfg.CurvePreferences = defaultCurves()\n"), "write the list inline"},
+		{"curves append classical fails", "c.go", goSrc("cfg.CurvePreferences = append(curves, tls.X25519)\n"), "write the list inline"},
 
 		// MaxVersion
-		{"max TLS 1.3 passes", "m.go", "c := &tls.Config{MaxVersion: tls.VersionTLS13}\n", ""},
-		{"max 0x0304 passes", "m.go", "cfg.MaxVersion = 0x0304\n", ""},
-		{"max TLS 1.2 fails", "m.go", "c := &tls.Config{MaxVersion: tls.VersionTLS12}\n", "tls.VersionTLS13"},
-		{"max TLS 1.0 fails", "m.go", "cfg.MaxVersion = tls.VersionTLS10\n", "tls.VersionTLS13"},
-		{"max hex fails", "m.go", "c := &tls.Config{MaxVersion: 0x0303}\n", "tls.VersionTLS13"},
-		{"max uint16 hex fails", "m.go", "cfg.MaxVersion = uint16(0x0303)\n", "tls.VersionTLS13"},
-		{"max uint16 const fails", "m.go", "cfg.MaxVersion = uint16(tls.VersionTLS11)\n", "tls.VersionTLS13"},
-		{"max decimal fails", "m.go", "cfg.MaxVersion = 771\n", "tls.VersionTLS13"},
-		{"max SSL3 fails", "m.go", "cfg.MaxVersion = tls.VersionSSL30\n", "tls.VersionTLS13"},
+		{"max TLS 1.3 passes", "m.go", goSrc("c := &tls.Config{MaxVersion: tls.VersionTLS13}\n"), ""},
+		{"max 0x0304 passes", "m.go", goSrc("cfg.MaxVersion = 0x0304\n"), ""},
+		{"max TLS 1.2 fails", "m.go", goSrc("c := &tls.Config{MaxVersion: tls.VersionTLS12}\n"), "tls.VersionTLS13"},
+		{"max TLS 1.0 fails", "m.go", goSrc("cfg.MaxVersion = tls.VersionTLS10\n"), "tls.VersionTLS13"},
+		{"max hex fails", "m.go", goSrc("c := &tls.Config{MaxVersion: 0x0303}\n"), "tls.VersionTLS13"},
+		{"max uint16 hex fails", "m.go", goSrc("cfg.MaxVersion = uint16(0x0303)\n"), "tls.VersionTLS13"},
+		{"max uint16 const fails", "m.go", goSrc("cfg.MaxVersion = uint16(tls.VersionTLS11)\n"), "tls.VersionTLS13"},
+		{"max decimal fails", "m.go", goSrc("cfg.MaxVersion = 771\n"), "tls.VersionTLS13"},
+		{"max SSL3 fails", "m.go", goSrc("cfg.MaxVersion = tls.VersionSSL30\n"), "tls.VersionTLS13"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

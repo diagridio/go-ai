@@ -16,6 +16,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -44,19 +48,38 @@ const (
 	msgCurvesNone   = "CurvePreferences names no hybrid post-quantum curve; add tls.X25519MLKEM768 (or tls.SecP256r1MLKEM768 / tls.SecP384r1MLKEM1024), or leave CurvePreferences unset"
 	msgCurvesOpaque = "CurvePreferences is set from a value this check cannot read; write the list inline (for example []tls.CurveID{tls.X25519MLKEM768, tls.X25519}) so it can confirm a hybrid post-quantum curve is included"
 	msgMaxVersion   = "MaxVersion caps TLS at 1.2 or older, which has no hybrid post-quantum key exchange; remove MaxVersion or set it to tls.VersionTLS13"
+	msgParse        = "cannot parse this Go file, so its CurvePreferences and MaxVersion settings cannot be checked: %v"
+
+	fieldCurvePreferences = "CurvePreferences"
+	fieldMaxVersion       = "MaxVersion"
+
+	// versionTLS12 is tls.VersionTLS12. A non-zero MaxVersion at or below it
+	// caps TLS where the hybrid key exchange is not available.
+	versionTLS12 = 0x0303
 )
+
+// hybridCurves are the crypto/tls curve IDs that use a hybrid post-quantum
+// key exchange.
+var hybridCurves = map[string]bool{
+	"X25519MLKEM768":     true,
+	"SecP256r1MLKEM768":  true,
+	"SecP384r1MLKEM1024": true,
+}
+
+// oldTLSVersions are the crypto/tls version constants for TLS 1.2 and older.
+var oldTLSVersions = map[string]bool{
+	"VersionSSL30": true,
+	"VersionTLS10": true,
+	"VersionTLS11": true,
+	"VersionTLS12": true,
+}
 
 var (
 	goDirectiveRE = regexp.MustCompile(`^\s*go\s+(\d+)\.(\d+)`)
 	// tlsmlkem (Go 1.24) turns off X25519MLKEM768; tlssecpmlkem (Go 1.26)
 	// turns off SecP256r1MLKEM768 and SecP384r1MLKEM1024.
-	tlsmlkemRE = regexp.MustCompile(`\b(tlsmlkem|tlssecpmlkem)\s*=\s*0\b`)
-	goDebugRE  = regexp.MustCompile(`^\s*//go:debug\b`)
-	// The assignment: a struct field (`:`) or a plain `=`, not a `==` comparison.
-	curvePrefsRE = regexp.MustCompile(`\bCurvePreferences\s*(?::|=([^=]|$))`)
-	hybridRE     = regexp.MustCompile(`\b(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024)\b`)
-	maxVersionRE = regexp.MustCompile(`(?i)\bMaxVersion\s*(?::|=)\s*(?:uint16\s*\(\s*)?(?:tls\.)?(VersionTLS1[012]|VersionSSL30|0x030[0-3]|76[89]|77[01])\b`)
-	nilRE        = regexp.MustCompile(`^nil\b`)
+	tlsmlkemRE   = regexp.MustCompile(`\b(tlsmlkem|tlssecpmlkem)\s*=\s*0\b`)
+	goDebugRE    = regexp.MustCompile(`^\s*//go:debug\b`)
 	dockerfileRE = regexp.MustCompile(`(?i)^(Dockerfile.*|.*\.dockerfile)$`)
 )
 
@@ -151,9 +174,6 @@ func CheckFile(path string, content []byte) []Finding {
 					}
 				}
 			}
-			if maxVersionRE.MatchString(line) {
-				add(n, msgMaxVersion)
-			}
 		case kindConfig:
 			if !strings.HasPrefix(trimmed, "#") {
 				if m := tlsmlkemRE.FindStringSubmatch(line); m != nil {
@@ -164,17 +184,7 @@ func CheckFile(path string, content []byte) []Finding {
 	}
 
 	if k == kindGo {
-		for _, loc := range curvePrefsRE.FindAllStringIndex(text, -1) {
-			start := loc[0]
-			if isCommentLine(text, start) {
-				continue
-			}
-			// Value begins right after the `:` or `=`.
-			valStart := start + strings.IndexAny(text[start:], ":=") + 1
-			if msg := checkCurveValue(text[valStart:]); msg != "" {
-				add(strings.Count(text[:start], "\n")+1, msg)
-			}
-		}
+		out = append(out, checkGoSource(path, content)...)
 	}
 	return out
 }
@@ -208,59 +218,126 @@ func goStringLiterals(line string) []string {
 	return out
 }
 
-func isCommentLine(text string, pos int) bool {
-	lineStart := strings.LastIndexByte(text[:pos], '\n') + 1
-	return strings.HasPrefix(strings.TrimSpace(text[lineStart:pos]), "//")
+// checkGoSource parses a Go file and checks every CurvePreferences and
+// MaxVersion it sets, in a composite literal (CurvePreferences: ...) or by
+// assignment (cfg.CurvePreferences = ...). Working on the syntax tree keeps
+// comments out of the check and follows a value split across lines.
+func checkGoSource(path string, content []byte) []Finding {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, content, parser.SkipObjectResolution)
+	if err != nil {
+		// Fail closed: a file the check cannot read could hide a setting.
+		return []Finding{{Path: path, Line: parseErrorLine(err), Msg: fmt.Sprintf(msgParse, err)}}
+	}
+	var out []Finding
+	check := func(field string, value ast.Expr) {
+		var msg string
+		switch field {
+		case fieldCurvePreferences:
+			msg = curvePreferencesProblem(value)
+		case fieldMaxVersion:
+			msg = maxVersionProblem(value)
+		}
+		if msg != "" {
+			out = append(out, Finding{Path: path, Line: fset.Position(value.Pos()).Line, Msg: msg})
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.KeyValueExpr:
+			if key, ok := n.Key.(*ast.Ident); ok {
+				check(key.Name, n.Value)
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) != len(n.Rhs) {
+				return true
+			}
+			for i, lhs := range n.Lhs {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok {
+					check(sel.Sel.Name, n.Rhs[i])
+				}
+			}
+		}
+		return true
+	})
+	return out
 }
 
-// checkCurveValue inspects the expression assigned to CurvePreferences and
-// returns a message, or "" if it is fine.
-func checkCurveValue(rest string) string {
-	rest = strings.TrimLeft(rest, " \t\r\n")
-	switch {
-	case nilRE.MatchString(rest):
-		return "" // nil keeps Go's default, which includes the hybrid curves.
-	case strings.HasPrefix(rest, "[]"):
-		body, ok := bracketed(rest, '{', '}')
-		if !ok {
-			return msgCurvesOpaque
+// parseErrorLine returns the line of the first parse error, or 1.
+func parseErrorLine(err error) int {
+	var list scanner.ErrorList
+	if errors.As(err, &list) && len(list) > 0 {
+		return list[0].Pos.Line
+	}
+	return 1
+}
+
+// curvePreferencesProblem returns the message for a CurvePreferences value,
+// or "" when the value keeps a hybrid curve.
+func curvePreferencesProblem(value ast.Expr) string {
+	switch v := ast.Unparen(value).(type) {
+	case *ast.Ident:
+		if v.Name == "nil" {
+			return "" // nil keeps Go's default, which includes the hybrid curves.
 		}
-		if hybridRE.MatchString(body) {
+	case *ast.CompositeLit:
+		// An empty list also keeps Go's default.
+		if len(v.Elts) == 0 || namesHybridCurve(v) {
 			return ""
 		}
 		return msgCurvesNone
-	case strings.HasPrefix(rest, "append("):
-		// The base slice cannot be read, so the appended values must name a
-		// hybrid curve.
-		args, ok := bracketed(rest, '(', ')')
-		if ok && hybridRE.MatchString(args) {
+	case *ast.CallExpr:
+		// The base slice of an append cannot be read, so the appended values
+		// must name a hybrid curve.
+		if fn, ok := v.Fun.(*ast.Ident); ok && fn.Name == "append" && namesHybridCurve(v) {
 			return ""
 		}
-		return msgCurvesOpaque
-	default:
-		return msgCurvesOpaque
 	}
+	return msgCurvesOpaque
 }
 
-// bracketed returns the text between the first open and its matching close.
-func bracketed(s string, open, close byte) (string, bool) {
-	i := strings.IndexByte(s, open)
-	if i < 0 {
-		return "", false
-	}
-	depth := 0
-	for j := i; j < len(s); j++ {
-		switch s[j] {
-		case open:
-			depth++
-		case close:
-			depth--
-			if depth == 0 {
-				return s[i+1 : j], true
-			}
+// namesHybridCurve reports whether an expression names a hybrid curve
+// anywhere inside it.
+func namesHybridCurve(expr ast.Node) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && hybridCurves[id.Name] {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// maxVersionProblem returns the message for a MaxVersion value, or "" when
+// the value does not cap TLS at 1.2 or older.
+func maxVersionProblem(value ast.Expr) string {
+	value = ast.Unparen(value)
+	if call, ok := value.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "uint16" {
+			value = ast.Unparen(call.Args[0])
 		}
 	}
-	return "", false
+	switch v := value.(type) {
+	case *ast.Ident:
+		if oldTLSVersions[v.Name] {
+			return msgMaxVersion
+		}
+	case *ast.SelectorExpr:
+		if oldTLSVersions[v.Sel.Name] {
+			return msgMaxVersion
+		}
+	case *ast.BasicLit:
+		if v.Kind != token.INT {
+			return ""
+		}
+		n, err := strconv.ParseUint(v.Value, 0, 64)
+		// Zero means no cap, so only a non-zero TLS 1.2-or-older number fails.
+		if err == nil && n != 0 && n <= versionTLS12 {
+			return msgMaxVersion
+		}
+	}
+	return ""
 }
 
 // ListFiles returns the repo-relative paths of the files to check under root:
