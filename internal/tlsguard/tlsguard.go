@@ -6,9 +6,8 @@
 //
 // Go 1.24 and later offer the hybrid key exchange by default, so this repo
 // gets it with no code. One line can turn it off without any other test
-// noticing: an old go directive, the tlsmlkem or tlssecpmlkem GODEBUG
-// setting, a
-// CurvePreferences list without a hybrid curve, or a MaxVersion below TLS 1.3.
+// noticing: an old go directive, the tlsmlkem or tlssecpmlkem GODEBUG setting,
+// a CurvePreferences list without a hybrid curve, or a MaxVersion below TLS 1.3.
 // The test in this package scans every tracked file for those.
 package tlsguard
 
@@ -53,8 +52,10 @@ const (
 	fieldCurvePreferences = "CurvePreferences"
 	fieldMaxVersion       = "MaxVersion"
 
-	// versionTLS12 is tls.VersionTLS12. A non-zero MaxVersion at or below it
-	// caps TLS where the hybrid key exchange is not available.
+	// A MaxVersion number from versionSSL30 to versionTLS12 caps TLS where the
+	// hybrid key exchange is not available. Numbers outside that range are not
+	// TLS versions, so a MaxVersion field on an unrelated type is left alone.
+	versionSSL30 = 0x0300
 	versionTLS12 = 0x0303
 )
 
@@ -249,7 +250,8 @@ func checkGoSource(path string, content []byte) []Finding {
 				check(key.Name, n.Value)
 			}
 		case *ast.AssignStmt:
-			if len(n.Lhs) != len(n.Rhs) {
+			// A compound assignment (+=, |=) does not set a new value.
+			if n.Tok != token.ASSIGN || len(n.Lhs) != len(n.Rhs) {
 				return true
 			}
 			for i, lhs := range n.Lhs {
@@ -332,8 +334,7 @@ func maxVersionProblem(value ast.Expr) string {
 			return ""
 		}
 		n, err := strconv.ParseUint(v.Value, 0, 64)
-		// Zero means no cap, so only a non-zero TLS 1.2-or-older number fails.
-		if err == nil && n != 0 && n <= versionTLS12 {
+		if err == nil && n >= versionSSL30 && n <= versionTLS12 {
 			return msgMaxVersion
 		}
 	}
