@@ -33,17 +33,22 @@ func (s *DaprStore) Get(ctx context.Context, key string, meta map[string]string)
 	return item.Value, item.Etag, true, nil
 }
 
+// Set saves with first-write concurrency. Without it Dapr treats the write as
+// last-write-wins, and some state stores then skip the etag check altogether.
+// With an empty etag it asks to write only a key that does not exist yet, but
+// Dapr leaves that case to each state store: Redis and PostgreSQL reject an
+// existing key, others may overwrite it (dapr/dapr#2739).
 func (s *DaprStore) Set(ctx context.Context, key string, value []byte, etag string, meta map[string]string) error {
-	var err error
-	if etag == "" {
-		err = s.client.SaveState(ctx, s.name, key, value, meta)
-	} else {
-		err = s.client.SaveStateWithETag(ctx, s.name, key, value, etag, meta)
-	}
+	err := s.client.SaveStateWithETag(ctx, s.name, key, value, etag, meta,
+		daprclient.WithConcurrency(daprclient.StateConcurrencyFirstWrite))
 	if err != nil && isETagConflict(err) {
 		return ErrETagConflict
 	}
 	return err
+}
+
+func (s *DaprStore) Put(ctx context.Context, key string, value []byte, meta map[string]string) error {
+	return s.client.SaveState(ctx, s.name, key, value, meta)
 }
 
 func (s *DaprStore) Delete(ctx context.Context, key string, meta map[string]string) error {

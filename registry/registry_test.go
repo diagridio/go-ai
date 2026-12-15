@@ -5,6 +5,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 )
@@ -46,6 +47,21 @@ func TestRegisterAndDiscover(t *testing.T) {
 	}
 }
 
+func TestMemoryStoreSetEmptyETagOnlyCreates(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore("")
+	if err := store.Set(ctx, "k", []byte("first"), "", nil); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	if err := store.Set(ctx, "k", []byte("second"), "", nil); !errors.Is(err, ErrETagConflict) {
+		t.Fatalf("second create: want ErrETagConflict, got %v", err)
+	}
+	value, _, _, _ := store.Get(ctx, "k", nil)
+	if string(value) != "first" {
+		t.Fatalf("second create overwrote the key: got %q", value)
+	}
+}
+
 func TestDeregister(t *testing.T) {
 	ctx := context.Background()
 	reg := New(NewMemoryStore(""))
@@ -68,15 +84,22 @@ func TestConcurrentRegister(t *testing.T) {
 	ctx := context.Background()
 	reg := New(NewMemoryStore(""))
 	var wg sync.WaitGroup
+	errs := make(chan error, 20)
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
 			name := string(rune('A' + n))
-			reg.Register(ctx, record(name, "langchaingo", "swarm", nil))
+			errs <- reg.Register(ctx, record(name, "langchaingo", "swarm", nil))
 		}(i)
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+	}
 	names, err := reg.List(ctx, "swarm")
 	if err != nil {
 		t.Fatalf("list: %v", err)

@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 )
 
 const keyPrefix = "agents:"
@@ -64,7 +66,7 @@ func (r *Registry) Register(ctx context.Context, rec *AgentRecord) error {
 	if err != nil {
 		return fmt.Errorf("registry: marshal record: %w", err)
 	}
-	if err := r.store.Set(ctx, agentKey(team, rec.Name), blob, "", partitionMeta(team)); err != nil {
+	if err := r.store.Put(ctx, agentKey(team, rec.Name), blob, partitionMeta(team)); err != nil {
 		return fmt.Errorf("registry: save agent record: %w", err)
 	}
 
@@ -158,7 +160,21 @@ func (r *Registry) updateIndex(ctx context.Context, team string, mutate func([]s
 		if !errors.Is(err, ErrETagConflict) {
 			return fmt.Errorf("registry: save index: %w", err)
 		}
-		// Concurrent writer won, retry with a fresh etag.
+		// Concurrent writer won: wait, then retry with a fresh etag.
+		if attempt < maxETagAttempts {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryDelay(attempt)):
+			}
+		}
 	}
 	return fmt.Errorf("registry: index update failed after %d etag retries", maxETagAttempts)
+}
+
+// retryDelay is python-ai's registry backoff: 250ms per attempt, capped at 1s,
+// plus up to 25% jitter so writers that collided do not collide again.
+func retryDelay(attempt int) time.Duration {
+	d := min(time.Duration(attempt)*250*time.Millisecond, time.Second)
+	return d + rand.N(d/4+1)
 }
