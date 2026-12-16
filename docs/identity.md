@@ -69,7 +69,7 @@ mints tokens this package would accept.
 | 401 | `oauth.invalid_audience` | An audience is configured and the `aud` claim does not contain it |
 | 401 | `oauth.invalid_signature` | The signature does not verify against the JWKS key the token names |
 | 401 | `oauth.decode_error` | The token is not a well-formed JWT |
-| 401 | `oauth.invalid_token` | Well-formed and correctly signed but unacceptable: a signing algorithm outside the RS256/ES256 allowlist, or a missing `exp`/`iss`/`sub` |
+| 401 | `oauth.invalid_token` | Well-formed but unacceptable: a signing algorithm that does not fit the JWKS key the token's `kid` names (RSA keys allow RS256/384/512 and PS256/384/512; EC keys allow ES256 on P-256, ES384 on P-384 and ES512 on P-521; `none` and HS* are never allowed), an algorithm that differs from the `alg` the key's JWK declares, or a missing `exp`/`iss`/`sub` |
 | 403 | `oauth.missing_scope` | The verified token lacks a scope `OAuthConfig.Scopes` requires |
 
 Every rejection carries `Cache-Control: no-store`, because an authorization
