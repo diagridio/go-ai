@@ -47,6 +47,7 @@ func (s *DaprStore) Set(ctx context.Context, key string, value []byte, etag stri
 	return err
 }
 
+// Put saves unconditionally (last-write-wins), for records that may be overwritten.
 func (s *DaprStore) Put(ctx context.Context, key string, value []byte, meta map[string]string) error {
 	return s.client.SaveState(ctx, s.name, key, value, meta)
 }
