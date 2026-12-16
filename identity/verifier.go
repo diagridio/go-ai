@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,10 +93,25 @@ const (
 	claimSubject = "sub"
 )
 
-// allowedAlgorithms is the signing allowlist. A token signed with anything
-// else — an HMAC algorithm that would accept the JWKS public key as a secret,
-// or none — is rejected before its signature is ever checked.
-var allowedAlgorithms = []jwa.SignatureAlgorithm{jwa.RS256, jwa.ES256}
+// keyClass identifies a kind of signing key: its JWK key type and, for
+// elliptic-curve keys, its curve.
+type keyClass struct {
+	kty jwa.KeyType
+	crv jwa.EllipticCurveAlgorithm
+}
+
+// keyAlgorithms is the signing allowlist, keyed by the kind of key the token's
+// kid names. It is the one place that maps a key to the algorithms it may sign
+// with: a new key type is one entry here. A token whose algorithm does not fit
+// its key — an HMAC algorithm that would accept the JWKS public key as a
+// secret, none, EdDSA, or an EC algorithm on the wrong curve — is rejected
+// before its signature is ever checked.
+var keyAlgorithms = map[keyClass][]jwa.SignatureAlgorithm{
+	{kty: jwa.RSA}:               {jwa.RS256, jwa.RS384, jwa.RS512, jwa.PS256, jwa.PS384, jwa.PS512},
+	{kty: jwa.EC, crv: jwa.P256}: {jwa.ES256},
+	{kty: jwa.EC, crv: jwa.P384}: {jwa.ES384},
+	{kty: jwa.EC, crv: jwa.P521}: {jwa.ES512},
+}
 
 // TokenVerifier verifies a raw inbound token and returns its claims.
 //
@@ -283,6 +299,8 @@ func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (map[string]
 	if err != nil {
 		return nil, tokenVerificationErrorf(ErrorCodeDecodeError, err)
 	}
+	// Reject an algorithm no key could sign with before fetching any keys, so
+	// none or HS256 never costs a JWKS lookup.
 	if !algorithmAllowed(headers.Algorithm()) {
 		return nil, tokenVerificationErrorf(ErrorCodeInvalidToken,
 			fmt.Errorf("signing algorithm %q is not allowed", headers.Algorithm()))
@@ -296,11 +314,14 @@ func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	if err := checkAlgorithmForKey(headers.Algorithm(), key); err != nil {
+		return nil, tokenVerificationErrorf(ErrorCodeInvalidToken, err)
+	}
 
-	// The algorithm is pinned to the one the header declares and the allowlist
-	// approved. Inferring it from the key type instead would accept any
-	// algorithm that key happens to support, leaving the allowlist guarding a
-	// claim nothing enforces.
+	// The algorithm is pinned to the one the header declares and
+	// checkAlgorithmForKey approved for this key. Inferring it from the key
+	// type instead would accept any algorithm that key happens to support,
+	// leaving the allowlist guarding a claim nothing enforces.
 	token, err := jwt.Parse(raw,
 		jwt.WithKey(headers.Algorithm(), key),
 		jwt.WithValidate(false),
@@ -384,13 +405,42 @@ func protectedHeaders(raw []byte) (jws.Headers, error) {
 	return signatures[0].ProtectedHeaders(), nil
 }
 
+// algorithmAllowed reports whether any kind of key in keyAlgorithms may sign
+// with alg.
 func algorithmAllowed(alg jwa.SignatureAlgorithm) bool {
-	for _, allowed := range allowedAlgorithms {
-		if alg == allowed {
+	for _, algs := range keyAlgorithms {
+		if slices.Contains(algs, alg) {
 			return true
 		}
 	}
 	return false
+}
+
+// checkAlgorithmForKey returns an error unless alg is one keyAlgorithms allows
+// for the kind of key, and, when the key's JWK declares an alg, alg is that
+// one.
+func checkAlgorithmForKey(alg jwa.SignatureAlgorithm, key jwk.Key) error {
+	class := keyClass{kty: key.KeyType()}
+	if class.kty == jwa.EC {
+		curved, ok := key.(interface {
+			Crv() jwa.EllipticCurveAlgorithm
+		})
+		if !ok {
+			return fmt.Errorf("ec key %q carries no curve", key.KeyID())
+		}
+		class.crv = curved.Crv()
+	}
+	if !slices.Contains(keyAlgorithms[class], alg) {
+		return fmt.Errorf("signing algorithm %q is not allowed for key %q (kty %q, crv %q)",
+			alg, key.KeyID(), class.kty, class.crv)
+	}
+	if declared, ok := key.Get(jwk.AlgorithmKey); ok {
+		if want := fmt.Sprint(declared); want != alg.String() {
+			return fmt.Errorf("signing algorithm %q does not match alg %q declared by key %q",
+				alg, want, key.KeyID())
+		}
+	}
+	return nil
 }
 
 // codeForValidationError maps a jwx claim failure onto the cross-SDK error
