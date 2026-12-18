@@ -12,11 +12,13 @@ import (
 // StateStore is the state-store contract the registry needs. DaprStore backs it
 // in production (local Dapr or Catalyst), MemoryStore backs the offline tests.
 // Set with the etag from Get for optimistic concurrency, or an empty etag for
-// first-write-only.
+// first-write-only; either way it returns ErrETagConflict when another write
+// got there first. Put writes unconditionally.
 type StateStore interface {
 	Name() string
 	Get(ctx context.Context, key string, meta map[string]string) (value []byte, etag string, found bool, err error)
 	Set(ctx context.Context, key string, value []byte, etag string, meta map[string]string) error
+	Put(ctx context.Context, key string, value []byte, meta map[string]string) error
 	Delete(ctx context.Context, key string, meta map[string]string) error
 }
 
@@ -57,12 +59,26 @@ func (m *MemoryStore) Get(_ context.Context, key string, _ map[string]string) ([
 func (m *MemoryStore) Set(_ context.Context, key string, value []byte, etag string, _ map[string]string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if etag != "" && etagString(m.etag[key]) != etag {
+	// A missing key has the empty etag, so an empty etag matches only a key
+	// that does not exist yet.
+	if etagString(m.etag[key]) != etag {
 		return ErrETagConflict
 	}
+	m.put(key, value)
+	return nil
+}
+
+func (m *MemoryStore) Put(_ context.Context, key string, value []byte, _ map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.put(key, value)
+	return nil
+}
+
+// put writes value and bumps the key's version. The caller holds m.mu.
+func (m *MemoryStore) put(key string, value []byte) {
 	m.data[key] = append([]byte(nil), value...)
 	m.etag[key]++
-	return nil
 }
 
 func (m *MemoryStore) Delete(_ context.Context, key string, _ map[string]string) error {

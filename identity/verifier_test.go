@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -383,6 +384,56 @@ func TestVerifyKeyFetchFailureIsNotReady(t *testing.T) {
 	_, err := v.Verify(context.Background(), s.sign(t, validClaims()))
 	if !errors.Is(err, ErrVerifierNotReady) {
 		t.Fatalf("want ErrVerifierNotReady, got %v", err)
+	}
+}
+
+// TestVerifyToleratesUnknownKeyType is an issuer publishing a post-quantum
+// ML-DSA key (kty AKP) next to its RSA key. jwx does not know that key type, and
+// by default rejects the whole key set over it, which would fail every token,
+// including ones still signed RS256. The set is served over HTTP so jwx's own
+// parsing runs: the fixture key set other tests inject skips it.
+func TestVerifyToleratesUnknownKeyType(t *testing.T) {
+	s := newSigner(t)
+	rsaSet, err := json.Marshal(s.public)
+	if err != nil {
+		t.Fatalf("marshal key set: %v", err)
+	}
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(rsaSet, &set); err != nil {
+		t.Fatalf("unmarshal key set: %v", err)
+	}
+	// An ML-DSA-44 public key is 1312 bytes (FIPS 204). The bytes are
+	// arbitrary: nothing may try to use this key.
+	pub := make([]byte, 1312)
+	if _, err := rand.Read(pub); err != nil {
+		t.Fatalf("generate key bytes: %v", err)
+	}
+	akp, err := json.Marshal(map[string]string{
+		"kty": "AKP",
+		"alg": "ML-DSA-44",
+		"kid": "ml-dsa",
+		"use": "sig",
+		"pub": base64.RawURLEncoding.EncodeToString(pub),
+	})
+	if err != nil {
+		t.Fatalf("marshal AKP key: %v", err)
+	}
+	// The unknown key comes first, so a parser that stops at it never reaches
+	// the RSA key.
+	set.Keys = append([]json.RawMessage{akp}, set.Keys...)
+	server := newJWKSServer(t, set)
+
+	v := NewJWKSVerifier(testIssuer, server.URL, "")
+	t.Cleanup(func() { _ = v.Close() })
+
+	claims, err := v.Verify(context.Background(), s.sign(t, validClaims()))
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if claims["sub"] != testSubject {
+		t.Errorf("sub = %v, want %s", claims["sub"], testSubject)
 	}
 }
 
@@ -1103,9 +1154,11 @@ func TestBuildVerifierPrefersPublishedJWKSURI(t *testing.T) {
 	}
 }
 
-// newJWKSServer serves set at /jwks.json on loopback, so a test that builds a
-// real verifier warms against it rather than the public internet.
-func newJWKSServer(t *testing.T, set jwk.Set) *httptest.Server {
+// newJWKSServer serves set, JSON-encoded, at /jwks.json on loopback, so a test
+// that builds a real verifier warms against it rather than the public internet.
+// set is any value that encodes as a key set, so a test can serve keys jwx
+// itself would refuse to hold.
+func newJWKSServer(t *testing.T, set any) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
