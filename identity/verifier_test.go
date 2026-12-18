@@ -6,6 +6,9 @@ package identity
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -315,6 +318,194 @@ func TestVerifyFailClosed(t *testing.T) {
 			v := s.verifier(tt.issuer, tt.audience)
 			_, err := v.Verify(context.Background(), tt.token(t))
 			requireCode(t, err, tt.wantCode)
+		})
+	}
+}
+
+// fixtureKey is a named private key, published in a key set under its kid.
+type fixtureKey struct {
+	kid string
+	raw any
+	alg jwa.SignatureAlgorithm // the JWK's declared alg; empty for none
+}
+
+// newKeySet returns a set publishing the public halves of the fixture keys.
+func newKeySet(t *testing.T, keys ...fixtureKey) jwk.Set {
+	t.Helper()
+	set := jwk.NewSet()
+	for _, k := range keys {
+		key, err := jwk.FromRaw(k.raw)
+		if err != nil {
+			t.Fatalf("wrap key %q: %v", k.kid, err)
+		}
+		if err := key.Set(jwk.KeyIDKey, k.kid); err != nil {
+			t.Fatalf("set kid %q: %v", k.kid, err)
+		}
+		if k.alg != "" {
+			if err := key.Set(jwk.AlgorithmKey, k.alg); err != nil {
+				t.Fatalf("set alg on %q: %v", k.kid, err)
+			}
+		}
+		public, err := key.PublicKey()
+		if err != nil {
+			t.Fatalf("derive public key %q: %v", k.kid, err)
+		}
+		if err := set.AddKey(public); err != nil {
+			t.Fatalf("add public key %q: %v", k.kid, err)
+		}
+	}
+	return set
+}
+
+// signRaw signs the valid claims with alg and a raw key, setting kid in the
+// header. The key is raw rather than a jwk.Key because jwx replaces the
+// header's kid with a jwk.Key's own, and some cases need a header naming one
+// key while signed by another.
+func signRaw(t *testing.T, alg jwa.SignatureAlgorithm, key any, kid string) string {
+	t.Helper()
+	token := jwt.New()
+	for name, value := range validClaims() {
+		if err := token.Set(name, value); err != nil {
+			t.Fatalf("set claim %q: %v", name, err)
+		}
+	}
+	headers := jws.NewHeaders()
+	if err := headers.Set(jws.KeyIDKey, kid); err != nil {
+		t.Fatalf("set kid: %v", err)
+	}
+	raw, err := jwt.Sign(token, jwt.WithKey(alg, key, jws.WithProtectedHeaders(headers)))
+	if err != nil {
+		t.Fatalf("sign %s token: %v", alg, err)
+	}
+	return string(raw)
+}
+
+// handCrafted returns a compact token carrying header and the valid claims,
+// with a junk signature, for headers jwx refuses to sign.
+func handCrafted(t *testing.T, header map[string]any) string {
+	t.Helper()
+	h, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	p, err := json.Marshal(validClaims())
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc(h) + "." + enc(p) + "." + enc([]byte("signature"))
+}
+
+// TestVerifyAlgorithmMatchesKey: the algorithm a token may use is chosen by
+// the key its kid names, never from a fixed list alone.
+func TestVerifyAlgorithmMatchesKey(t *testing.T) {
+	rsaRaw, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	ecRaw := func(curve elliptic.Curve) *ecdsa.PrivateKey {
+		key, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatalf("generate ec key: %v", err)
+		}
+		return key
+	}
+	p256, p384, p521 := ecRaw(elliptic.P256()), ecRaw(elliptic.P384()), ecRaw(elliptic.P521())
+	_, edPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+
+	set := newKeySet(t,
+		fixtureKey{kid: "rsa", raw: rsaRaw},
+		fixtureKey{kid: "rsa-rs256", raw: rsaRaw, alg: jwa.RS256},
+		fixtureKey{kid: "p256", raw: p256},
+		fixtureKey{kid: "p384", raw: p384},
+		fixtureKey{kid: "p521", raw: p521},
+		fixtureKey{kid: "ed25519", raw: edPrivate},
+	)
+
+	tests := []struct {
+		name     string
+		token    func(t *testing.T) string
+		wantCode string // empty: the token verifies
+	}{
+		{name: "RS256 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.RS256, rsaRaw, "rsa") }},
+		{name: "RS384 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.RS384, rsaRaw, "rsa") }},
+		{name: "RS512 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.RS512, rsaRaw, "rsa") }},
+		{name: "PS256 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.PS256, rsaRaw, "rsa") }},
+		{name: "PS384 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.PS384, rsaRaw, "rsa") }},
+		{name: "PS512 on an RSA key", token: func(t *testing.T) string { return signRaw(t, jwa.PS512, rsaRaw, "rsa") }},
+		{name: "ES256 on a P-256 key", token: func(t *testing.T) string { return signRaw(t, jwa.ES256, p256, "p256") }},
+		{name: "ES384 on a P-384 key", token: func(t *testing.T) string { return signRaw(t, jwa.ES384, p384, "p384") }},
+		{name: "ES512 on a P-521 key", token: func(t *testing.T) string { return signRaw(t, jwa.ES512, p521, "p521") }},
+		{name: "RS256 on an RSA key declaring RS256", token: func(t *testing.T) string { return signRaw(t, jwa.RS256, rsaRaw, "rsa-rs256") }},
+		{
+			name:     "ES256 naming an RSA key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.ES256, p256, "rsa") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "ES256 on a P-384 key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.ES256, p256, "p384") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "ES384 on a P-256 key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.ES384, p384, "p256") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "RS256 naming a P-256 key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.RS256, rsaRaw, "p256") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "PS256 on an RSA key declaring RS256",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.PS256, rsaRaw, "rsa-rs256") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "EdDSA on an Ed25519 key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.EdDSA, edPrivate, "ed25519") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name:     "HS256 naming an RSA key",
+			token:    func(t *testing.T) string { return signRaw(t, jwa.HS256, []byte("public-key-as-secret"), "rsa") },
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name: "none naming an RSA key",
+			token: func(t *testing.T) string {
+				return handCrafted(t, map[string]any{"alg": "none", "kid": "rsa"})
+			},
+			wantCode: ErrorCodeInvalidToken,
+		},
+		{
+			name: "unknown algorithm naming an RSA key",
+			token: func(t *testing.T) string {
+				return handCrafted(t, map[string]any{"alg": "XS999", "kid": "rsa"})
+			},
+			wantCode: ErrorCodeInvalidToken,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := NewJWKSVerifier(testIssuer, testJWKSURI, "")
+			v.keys = func(context.Context) (jwk.Set, error) { return set, nil }
+			claims, err := v.Verify(context.Background(), tt.token(t))
+			if tt.wantCode != "" {
+				requireCode(t, err, tt.wantCode)
+				return
+			}
+			if err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+			if claims["sub"] != testSubject {
+				t.Errorf("sub = %v, want %s", claims["sub"], testSubject)
+			}
 		})
 	}
 }
